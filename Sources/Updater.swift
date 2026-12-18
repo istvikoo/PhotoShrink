@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import AppKit
 
@@ -26,7 +27,8 @@ struct GitHubRelease: Decodable {
     let assets: [Asset]
 
     var version: String { tag_name.hasPrefix("v") ? String(tag_name.dropFirst()) : tag_name }
-    var zipAsset: Asset? { assets.first { $0.name.lowercased().hasSuffix(".zip") } }
+    var zipAsset: Asset? { assets.first { $0.name == "PhotoShrink-\(version).zip" } }
+    var signature: URL? { assets.first { $0.name == "PhotoShrink-\(version).zip.sig" }?.browser_download_url }
 }
 
 /// "1.10.0" > "1.9.2"
@@ -44,7 +46,7 @@ enum UpdateError: LocalizedError {
     case noAsset, badArchive, wrongApp, translocated, rateLimited, badResponse, cannotReplace(String)
     var errorDescription: String? {
         switch self {
-        case .noAsset: return tr("У релізі немає zip-файлу з програмою", "The release has no app zip file")
+        case .noAsset: return tr("У релізі немає архіву або його підпису", "The release has no archive or signature")
         case .badArchive: return tr("Не вдалося розпакувати оновлення", "Could not unpack the update")
         case .wrongApp: return tr("Завантажений файл не пройшов перевірку", "The downloaded app failed verification")
         case .translocated:
@@ -71,6 +73,7 @@ final class Updater: ObservableObject {
         let version: String
         let page: URL
         let zip: URL?
+        let signature: URL?
     }
 
     @Published var state: State = .idle
@@ -122,7 +125,7 @@ final class Updater: ObservableObject {
 
                 if isVersion(release.version, newerThan: Self.currentVersion) {
                     state = .available(GitHubReleaseInfo(version: release.version, page: release.html_url,
-                                                         zip: release.zipAsset?.browser_download_url))
+                                                         zip: release.zipAsset?.browser_download_url, signature: release.signature))
                 } else {
                     state = .idle
                     if userInitiated {
@@ -141,12 +144,17 @@ final class Updater: ObservableObject {
     }
 
     func install(_ info: GitHubReleaseInfo) {
-        guard let zipURL = info.zip else { fail(UpdateError.noAsset, page: info.page); return }
+        guard !AppModel.shared.isProcessing, state == .available(info) else { return }
+        guard let zipURL = info.zip, let signatureURL = info.signature else { fail(UpdateError.noAsset, page: info.page); return }
         state = .installing
         Task {
             do {
-                let (tmpZip, _) = try await URLSession.shared.download(from: zipURL)
-                let newApp = try await Task.detached { try Self.unpackAndVerify(tmpZip, expectedVersion: info.version) }.value
+                let (signature, response) = try await URLSession.shared.data(from: signatureURL)
+                guard (response as? HTTPURLResponse)?.statusCode == 200, signature.count == 64 else { throw UpdateError.wrongApp }
+                let (tmpZip, download) = try await URLSession.shared.download(from: zipURL)
+                defer { try? FileManager.default.removeItem(at: tmpZip) }
+                guard (download as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateError.badResponse }
+                let newApp = try await Task.detached { try Self.unpackAndVerify(tmpZip, signature: signature, expectedVersion: info.version) }.value
                 let unpackDir = newApp.deletingLastPathComponent()
                 do { try Self.replaceRunningApp(with: newApp) } catch {
                     try? FileManager.default.removeItem(at: unpackDir)
@@ -191,9 +199,16 @@ final class Updater: ObservableObject {
         return p.terminationStatus
     }
 
+    nonisolated static func verifyArchive(_ zip: URL, signature: Data) throws {
+        guard let keyFile = Bundle.main.url(forResource: "release", withExtension: "pub"),
+              let raw = Data(base64Encoded: try Data(contentsOf: keyFile)),
+              try Curve25519.Signing.PublicKey(rawRepresentation: raw)
+                .isValidSignature(signature, for: Data(contentsOf: zip)) else { throw UpdateError.wrongApp }
+    }
+
     /// Unzips the download and checks it is really PhotoShrink of the expected version.
-    nonisolated private static func unpackAndVerify(_ zip: URL, expectedVersion: String) throws -> URL {
-        defer { try? FileManager.default.removeItem(at: zip) }
+    nonisolated private static func unpackAndVerify(_ zip: URL, signature: Data, expectedVersion: String) throws -> URL {
+        try verifyArchive(zip, signature: signature)
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("PhotoShrinkUpdate-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         guard run("/usr/bin/ditto", ["-x", "-k", zip.path, dir.path]) == 0 else {
@@ -212,7 +227,6 @@ final class Updater: ObservableObject {
             try? FileManager.default.removeItem(at: dir)
             throw UpdateError.wrongApp
         }
-        _ = run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", app.path])
         return app
     }
 
@@ -240,6 +254,7 @@ final class Updater: ObservableObject {
 /// Banner shown at the top of the window when a new version exists.
 struct UpdateBanner: View {
     @ObservedObject var updater = Updater.shared
+    let isProcessing: Bool
 
     var body: some View {
         switch updater.state {
@@ -251,6 +266,7 @@ struct UpdateBanner: View {
                 Button(tr("Що нового", "What's new")) { NSWorkspace.shared.open(info.page) }
                     .buttonStyle(.link)
                 Button(tr("Оновити", "Update")) { updater.install(info) }
+                    .disabled(isProcessing)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
             }

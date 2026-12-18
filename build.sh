@@ -14,6 +14,7 @@ lipo -create build/PhotoShrink-arm64 build/PhotoShrink-x86_64 -output "$APP/Cont
 rm build/PhotoShrink-*
 
 cp Resources/Info.plist "$APP/Contents/"
+cp Resources/release.pub "$APP/Contents/Resources/"
 cp -R Resources/en.lproj Resources/uk.lproj "$APP/Contents/Resources/"
 swift Resources/MakeIcon.swift build/AppIcon.iconset
 iconutil -c icns build/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"

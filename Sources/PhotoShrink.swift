@@ -62,9 +62,10 @@ struct CompressOptions: Sendable {
 // MARK: - Compression (ImageIO, no third-party code)
 
 enum CompressError: LocalizedError {
-    case cannotRead, cannotResize, cannotWrite
+    case cannotRead, cannotResize, cannotWrite, multipleImages
     var errorDescription: String? {
         switch self {
+        case .multipleImages: return tr("Кілька кадрів або сторінок — файл пропущено", "Multiple frames or pages — file skipped")
         case .cannotRead: return tr("Не вдалося прочитати файл", "Cannot read the file")
         case .cannotResize: return tr("Не вдалося змінити розмір", "Cannot resize the image")
         case .cannotWrite: return tr("Не вдалося зберегти файл", "Cannot save the file")
@@ -77,6 +78,8 @@ struct CompressResult: Sendable {
     let width: Int
     let height: Int
     let bytes: Int64
+    let fileID: NSNumber?
+    let modified: Date?
 }
 
 enum Compressor {
@@ -114,21 +117,23 @@ enum Compressor {
     }
 
     /// - Parameter replacing: a previous result of the same photo that should be replaced.
-    static func compress(_ url: URL, options o: CompressOptions, replacing old: URL? = nil) throws -> CompressResult {
+    static func compress(_ url: URL, options o: CompressOptions, replacing old: CompressResult? = nil) throws -> CompressResult {
         // Frees temporary ImageIO objects right after each photo.
         try autoreleasepool { try compressImpl(url, o, replacing: old) }
     }
 
-    private static func compressImpl(_ url: URL, _ o: CompressOptions, replacing old: URL?) throws -> CompressResult {
+    private static func compressImpl(_ url: URL, _ o: CompressOptions, replacing old: CompressResult?) throws -> CompressResult {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
               let w = props[kCGImagePropertyPixelWidth] as? Int,
               let h = props[kCGImagePropertyPixelHeight] as? Int, w > 0, h > 0
         else { throw CompressError.cannotRead }
 
+        guard CGImageSourceGetCount(src) == 1 else { throw CompressError.multipleImages }
+
         // Scale so that width*height ≈ target megapixels. Never upscale.
         let target = max(0.01, o.megapixels) * 1_000_000
-        let scale = min(1.0, (target / Double(w * h)).squareRoot())
+        let scale = min(1.0, (target / (Double(w) * Double(h))).squareRoot())
         let maxSide = max(1, Int((Double(max(w, h)) * scale).rounded()))
 
         let thumbOpts: [CFString: Any] = [
@@ -153,11 +158,10 @@ enum Compressor {
         // JPEG has no transparency: put transparent images on white instead of black.
         if typeID == UTType.jpeg.identifier { image = flattenedOnWhite(image) }
 
-        // Output path. The file is created right away so parallel jobs never pick the same name.
         let dir = o.outputDir ?? url.deletingLastPathComponent().appendingPathComponent(outputFolderName(), isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if let old { try? FileManager.default.removeItem(at: old) }
-        let outURL = try reserveUniqueURL(in: dir, base: url.deletingPathExtension().lastPathComponent, ext: ext)
+        let temp = dir.appendingPathComponent(".\(UUID().uuidString).\(ext)")
+        defer { try? FileManager.default.removeItem(at: temp) }
 
         // Metadata: keep EXIF/GPS/etc., but orientation is already applied to the pixels.
         var outProps: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: o.quality]
@@ -178,31 +182,39 @@ enum Compressor {
         }
         outProps[kCGImagePropertyOrientation] = 1
 
-        guard let dest = CGImageDestinationCreateWithURL(outURL as CFURL, typeID as CFString, 1, nil) else {
-            try? FileManager.default.removeItem(at: outURL)
+        guard let dest = CGImageDestinationCreateWithURL(temp as CFURL, typeID as CFString, 1, nil) else {
             throw CompressError.cannotWrite
         }
         CGImageDestinationAddImage(dest, image, outProps as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else {
-            try? FileManager.default.removeItem(at: outURL)
-            throw CompressError.cannotWrite
-        }
+        guard CGImageDestinationFinalize(dest) else { throw CompressError.cannotWrite }
 
-        let bytes = (try? outURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        return CompressResult(url: outURL, width: image.width, height: image.height, bytes: Int64(bytes))
+        let attrs = try FileManager.default.attributesOfItem(atPath: temp.path)
+        let base = url.deletingPathExtension().lastPathComponent
+        let out: URL
+        // Replace only our unchanged result in the same folder and format.
+        if let old, old.url.deletingLastPathComponent().path == dir.path, old.url.pathExtension == ext,
+           old.url.standardizedFileURL != url.standardizedFileURL,
+           let id = old.fileID, let modified = old.modified,
+           let current = try? FileManager.default.attributesOfItem(atPath: old.url.path),
+           current[.systemFileNumber] as? NSNumber == id, current[.modificationDate] as? Date == modified {
+            guard rename(temp.path, old.url.path) == 0 else { throw CompressError.cannotWrite }
+            out = old.url
+        } else {
+            out = try publish(temp, in: dir, base: base, ext: ext)
+        }
+        return CompressResult(url: out, width: image.width, height: image.height,
+                              bytes: (attrs[.size] as? NSNumber)?.int64Value ?? 0,
+                              fileID: attrs[.systemFileNumber] as? NSNumber, modified: attrs[.modificationDate] as? Date)
     }
 
     private static let writableTypes = Set((CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? [])
 
-    /// Creates an empty file with a free name ("name.heic", "name (2).heic", …) and returns it.
-    /// O_EXCL makes the check-and-create atomic, so two jobs can't grab the same name.
-    private static func reserveUniqueURL(in dir: URL, base: String, ext: String) throws -> URL {
+    private static func publish(_ temp: URL, in dir: URL, base: String, ext: String) throws -> URL {
         var n = 1
         while true {
             let name = n == 1 ? base : "\(base) (\(n))"
             let candidate = dir.appendingPathComponent(name).appendingPathExtension(ext)
-            let fd = open(candidate.path, O_CREAT | O_EXCL | O_WRONLY, mode_t(0o644))
-            if fd >= 0 { close(fd); return candidate }
+            if renamex_np(temp.path, candidate.path, UInt32(RENAME_EXCL)) == 0 { return candidate }
             if errno != EEXIST { throw CompressError.cannotWrite }
             n += 1
         }
@@ -248,128 +260,127 @@ final class AppModel: ObservableObject {
     @Published private(set) var scansRunning = 0
     @Published var dropHover = false
 
-    var savedBytes: Int64 {
-        items.reduce(0) { sum, item in
-            guard let r = item.result else { return sum }
-            return sum + (item.originalBytes - r.bytes)
-        }
+    private var scans: [UUID: Task<Void, Never>] = [:]
+    private var known = Set<URL>()
+    private(set) var savedBytes: Int64 = 0
+    private var folders: [URL: Int] = [:]
+    var folderCount: Int { folders.count }
+
+    private func account(_ item: PhotoItem, factor: Int) {
+        guard let r = item.result else { return }
+        savedBytes += Int64(factor) * (item.originalBytes - r.bytes)
+        let dir = r.url.deletingLastPathComponent()
+        folders[dir, default: 0] += factor
+        if folders[dir] == 0 { folders.removeValue(forKey: dir) }
     }
 
-    /// Folders that hold results, in list order, without repeats.
-    var outputFolders: [URL] {
-        var seen = Set<URL>()
-        return items.compactMap { $0.result?.url.deletingLastPathComponent() }.filter { seen.insert($0).inserted }
-    }
-
-    /// Opens the folder with results; with several folders, shows a result from each in Finder.
     func revealOutputFolders() {
-        let folders = outputFolders
-        if folders.count == 1 {
-            NSWorkspace.shared.open(folders[0])
-        } else {
-            let files = folders.compactMap { dir in items.first { $0.result?.url.deletingLastPathComponent() == dir }?.result?.url }
-            NSWorkspace.shared.activateFileViewerSelecting(files)
-        }
+        var seen = Set<URL>()
+        let files = items.compactMap { $0.result?.url }.filter { seen.insert($0.deletingLastPathComponent()).inserted }
+        if files.count == 1 { NSWorkspace.shared.open(files[0].deletingLastPathComponent()) }
+        else { NSWorkspace.shared.activateFileViewerSelecting(files) }
     }
 
-    /// Adds files and folders. Scanning runs in the background so big folders don't freeze the window.
     func add(_ urls: [URL]) {
-        let known = Set(items.map(\.url))
+        let id = UUID()
         scansRunning += 1
-        Task.detached(priority: .userInitiated) {
-            var seen = known
-            var found: [PhotoItem] = []
-            for url in Self.expand(urls) where seen.insert(url).inserted {
-                guard let info = Compressor.info(of: url) else { continue }
-                found.append(PhotoItem(url: url, originalBytes: info.bytes,
-                                       originalMP: Double(info.width * info.height) / 1_000_000))
+        scans[id] = Task.detached(priority: .userInitiated) {
+            var seen = Set<URL>()
+            var batch: [PhotoItem] = []
+            func collect(_ url: URL) {
+                guard Self.isImage(url), seen.insert(url).inserted, let info = Compressor.info(of: url) else { return }
+                batch.append(PhotoItem(url: url, originalBytes: info.bytes,
+                                       originalMP: Double(info.width) * Double(info.height) / 1_000_000))
             }
-            await self.append(found)
-        }
-    }
-
-    private func append(_ found: [PhotoItem]) {
-        scansRunning -= 1
-        // Another scan may have finished meanwhile, so check for duplicates again.
-        let known = Set(items.map(\.url))
-        items.append(contentsOf: found.filter { !known.contains($0.url) })
-    }
-
-    /// Files are taken as-is; folders are scanned recursively for images.
-    nonisolated private static func expand(_ urls: [URL]) -> [URL] {
-        var out: [URL] = []
-        for url in urls.map(\.standardizedFileURL) {
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
-            if isDir.boolValue {
-                // skipsPackageDescendants: don't dig into "Photos Library.photoslibrary" and similar.
-                let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.contentTypeKey],
-                                                       options: [.skipsHiddenFiles, .skipsPackageDescendants])
-                while let f = e?.nextObject() as? URL {
-                    if allOutputFolderNames.contains(f.lastPathComponent) { e?.skipDescendants(); continue }
-                    if isImage(f) { out.append(f.standardizedFileURL) }
+            for url in urls.map(\.standardizedFileURL) {
+                if Task.isCancelled { return }
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+                if isDir.boolValue {
+                    let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.contentTypeKey],
+                                                           options: [.skipsHiddenFiles, .skipsPackageDescendants])
+                    while let f = e?.nextObject() as? URL {
+                        if Task.isCancelled { return }
+                        if allOutputFolderNames.contains(f.lastPathComponent) { e?.skipDescendants(); continue }
+                        collect(f.standardizedFileURL)
+                        if batch.count >= 64 { await self.append(batch, id); batch.removeAll() }
+                    }
+                } else {
+                    collect(url)
+                    if batch.count >= 64 { await self.append(batch, id); batch.removeAll() }
                 }
-            } else if isImage(url) {
-                out.append(url)
             }
+            await self.append(batch, id, finished: true)
         }
-        return out
+    }
+
+    private func append(_ batch: [PhotoItem], _ id: UUID, finished: Bool = false) {
+        guard scans[id] != nil else { return }
+        let new = batch.filter { known.insert($0.url).inserted }
+        items.append(contentsOf: new)
+        if finished { scans[id] = nil; scansRunning -= 1 }
     }
 
     nonisolated private static func isImage(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType?.conforms(to: .image) ?? false
     }
 
-    func clear() { if !isProcessing { items.removeAll() } }
+    func clear() {
+        guard !isProcessing else { return }
+        scans.values.forEach { $0.cancel() }
+        scans.removeAll()
+        scansRunning = 0
+        known.removeAll()
+        folders.removeAll()
+        savedBytes = 0
+        items.removeAll()
+    }
 
-    func remove(_ id: UUID) { if !isProcessing { items.removeAll { $0.id == id } } }
+    func remove(_ id: UUID) {
+        guard !isProcessing, let i = items.firstIndex(where: { $0.id == id }) else { return }
+        account(items[i], factor: -1)
+        known.remove(items[i].url)
+        items.remove(at: i)
+    }
 
     func process(_ options: CompressOptions) {
-        guard !isProcessing, !items.isEmpty else { return }
+        guard !isProcessing, scansRunning == 0, !items.isEmpty, Updater.shared.state != .installing else { return }
         var todo = items.indices.filter { !items[$0].isDone }
-        // Everything is already done: the user changed settings and wants to redo all of them.
         if todo.isEmpty { todo = Array(items.indices) }
-
         isProcessing = true
-        var jobs: [(id: UUID, url: URL, old: URL?)] = []
-        for i in todo {
-            jobs.append((items[i].id, items[i].url, items[i].result?.url))
-            items[i].status = .pending
-            items[i].result = nil
-        }
-        let limit = max(2, ProcessInfo.processInfo.activeProcessorCount / 2)
+        for i in todo { items[i].status = .pending }
+        let system = ProcessInfo.processInfo
+        let largestMP = min(options.megapixels, items.map(\.originalMP).max() ?? 1)
+        // Budget a quarter of RAM for concurrent pixel buffers, about 16 bytes per pixel.
+        let memoryLimit = Double(system.physicalMemory) / (64_000_000 * max(1, largestMP))
+        let limit = max(1, min(system.activeProcessorCount / 2, Int(memoryLimit)))
 
         Task {
-            await withTaskGroup(of: (UUID, Result<CompressResult, Error>).self) { group in
-                var running = 0
-                for job in jobs {
-                    if running >= limit, let (doneID, outcome) = await group.next() {
-                        apply(doneID, outcome)
-                        running -= 1
-                    }
-                    update(job.id) { $0.status = .working }
+            // While processing, rows can only be appended, so existing indices stay valid.
+            await withTaskGroup(of: (Int, Result<CompressResult, Error>).self) { group in
+                for (offset, i) in todo.enumerated() {
+                    if offset >= limit, let (index, outcome) = await group.next() { apply(index, outcome) }
+                    items[i].status = .working
+                    let item = items[i]
                     group.addTask {
-                        (job.id, Result { try Compressor.compress(job.url, options: options, replacing: job.old) })
+                        (i, Result { try Compressor.compress(item.url, options: options, replacing: item.result) })
                     }
-                    running += 1
                 }
-                for await (doneID, outcome) in group { apply(doneID, outcome) }
+                for await (index, outcome) in group { apply(index, outcome) }
             }
             isProcessing = false
         }
     }
 
-    private func apply(_ id: UUID, _ outcome: Result<CompressResult, Error>) {
-        update(id) { item in
-            switch outcome {
-            case .success(let r): item.result = r; item.status = .done
-            case .failure(let e): item.status = .failed(e.localizedDescription)
-            }
+    private func apply(_ i: Int, _ outcome: Result<CompressResult, Error>) {
+        switch outcome {
+        case .success(let r):
+            account(items[i], factor: -1)
+            items[i].result = r
+            account(items[i], factor: 1)
+            items[i].status = .done
+        case .failure(let e): items[i].status = .failed(e.localizedDescription)
         }
-    }
-
-    private func update(_ id: UUID, _ change: (inout PhotoItem) -> Void) {
-        if let i = items.firstIndex(where: { $0.id == id }) { change(&items[i]) }
     }
 }
 
@@ -402,6 +413,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 struct ContentView: View {
+    @ObservedObject private var updater = Updater.shared
     @ObservedObject var model = AppModel.shared
 
     @AppStorage("megapixels") private var megapixels: Double = 12
@@ -414,7 +426,7 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            UpdateBanner()
+            UpdateBanner(isProcessing: model.isProcessing)
             settings
                 .padding(16)
             Divider()
@@ -530,7 +542,7 @@ struct ContentView: View {
             HStack {
                 Button { openFiles() } label: { Label(tr("Додати", "Add"), systemImage: "plus") }
                 Button(tr("Очистити", "Clear")) { model.clear() }
-                    .disabled(model.items.isEmpty || model.isProcessing)
+                    .disabled((model.items.isEmpty && model.scansRunning == 0) || model.isProcessing)
                 if model.scansRunning > 0 {
                     ProgressView().controlSize(.small)
                     Text(tr("Пошук фото…", "Finding photos…")).foregroundStyle(.secondary).lineLimit(1)
@@ -538,9 +550,9 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if !model.outputFolders.isEmpty {
+            if model.folderCount > 0 {
                 Button { model.revealOutputFolders() } label: {
-                    Label(model.outputFolders.count > 1 ? tr("Відкрити папки", "Open folders") : tr("Відкрити папку", "Open folder"),
+                    Label(model.folderCount > 1 ? tr("Відкрити папки", "Open folders") : tr("Відкрити папку", "Open folder"),
                           systemImage: "folder")
                 }
                 .help(tr("Показати стиснуті файли у Finder", "Show compressed files in Finder"))
@@ -556,7 +568,7 @@ struct ContentView: View {
                 Button(tr("Стиснути", "Compress")) { start() }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
-                    .disabled(model.items.isEmpty || model.isProcessing || megapixels <= 0)
+                    .disabled(model.items.isEmpty || model.isProcessing || model.scansRunning > 0 || updater.state == .installing || megapixels <= 0)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
@@ -702,7 +714,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+#if !TESTING
 @main
+#endif
 struct PhotoShrinkApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @AppStorage("language") private var language: AppLanguage = .system

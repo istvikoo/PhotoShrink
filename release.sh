@@ -15,6 +15,7 @@ if git rev-parse "v$VER" >/dev/null 2>&1; then
   echo "Tag v$VER already exists."; exit 1
 fi
 
+swift scripts/sign.swift
 # Bump version in Info.plist
 PB=/usr/libexec/PlistBuddy
 $PB -c "Set :CFBundleShortVersionString $VER" Resources/Info.plist
@@ -24,10 +25,11 @@ $PB -c "Set :CFBundleVersion $BUILD" Resources/Info.plist
 ./build.sh
 ZIP="build/PhotoShrink-$VER.zip"
 ditto -c -k --keepParent build/PhotoShrink.app "$ZIP"
+swift scripts/sign.swift "$ZIP"
 
-git commit -am "Release v$VER" || true
+git commit -m "Release v$VER" -- Resources/Info.plist
 git tag "v$VER"
 git push origin HEAD
 git push origin "v$VER"
-gh release create "v$VER" "$ZIP" --title "PhotoShrink $VER" --generate-notes
+gh release create "v$VER" "$ZIP" "$ZIP.sig" --title "PhotoShrink $VER" --generate-notes
 echo "Released v$VER"

@@ -14,7 +14,8 @@ A small native macOS app that shrinks photos to a given number of **megapixels**
 - Keeps EXIF metadata (date, camera, GPS) and applies rotation correctly
 - Never upscales and never overwrites originals: results go to a `Compressed` folder or a folder you pick
 - English and Ukrainian interface
-- Updates itself from GitHub Releases
+- Skips multi-frame images and multi-page files to avoid losing content
+- Verifies signed GitHub Releases before unpacking updates
 - Universal app (Apple Silicon + Intel), macOS 13 or later, no dependencies, uses only Apple's ImageIO
 
 ## Install
@@ -35,7 +36,12 @@ Needs only the Xcode Command Line Tools (`xcode-select --install`):
 ./build.sh            # → build/PhotoShrink.app
 ```
 
+Run `./Tests/check.sh` to check compression, queue state and update signatures using temporary files.
+
 ## Publish a release
+
+Keep a secure backup of `~/.config/PhotoShrink/release.key` outside the repository. The release script signs the zip with that key and publishes the detached `.zip.sig`. To use another key location, set `PHOTOSHRINK_RELEASE_KEY`. Existing installations with signature verification trust the public key in `Resources/release.pub`. A different key requires a trusted migration or manual installation.
+
 
 ```bash
 ./release.sh 1.1.0
@@ -60,7 +66,8 @@ Installed copies see the new version on their next launch (they check at most ev
 - Зберігає метадані (дата, камера, GPS)
 - Не збільшує фото й не перезаписує оригінали
 - Українська та англійська мови
-- Оновлюється сама з GitHub Releases
+- Пропускає багатокадрові та багатосторінкові файли
+- Перевіряє підпис оновлень із GitHub Releases перед розпакуванням
 
 **Встановлення:** завантажте zip з [Releases](../../releases/latest), перемістіть `PhotoShrink.app` у «Програми».
 Під час першого запуску macOS заблокує програму, бо вона не нотаризована Apple. Відкрийте **Системні параметри → Приватність і безпека** і натисніть **Все одно відкрити**.

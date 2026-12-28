@@ -62,9 +62,10 @@ struct CompressOptions: Sendable {
 // MARK: - Compression (ImageIO, no third-party code)
 
 enum CompressError: LocalizedError {
-    case cannotRead, cannotResize, cannotWrite, multipleImages
+    case cannotRead, cannotResize, cannotWrite, multipleImages, notSmaller
     var errorDescription: String? {
         switch self {
+        case .notSmaller: return tr("Вже оптимальне, нову копію не створено", "Already optimal, no new copy made")
         case .multipleImages: return tr("Кілька кадрів або сторінок — файл пропущено", "Multiple frames or pages — file skipped")
         case .cannotRead: return tr("Не вдалося прочитати файл", "Cannot read the file")
         case .cannotResize: return tr("Не вдалося змінити розмір", "Cannot resize the image")
@@ -146,22 +147,18 @@ enum Compressor {
         else { throw CompressError.cannotResize }
 
         // Pick output type; fall back to JPEG if the system can't write it (e.g. RAW).
+        let sourceType = CGImageSourceGetType(src) as String?
         var typeID: String
         switch o.format {
         case .heic: typeID = UTType.heic.identifier
         case .jpeg: typeID = UTType.jpeg.identifier
-        case .original: typeID = (CGImageSourceGetType(src) as String?) ?? UTType.jpeg.identifier
+        case .original: typeID = sourceType ?? UTType.jpeg.identifier
         }
         if !writableTypes.contains(typeID) { typeID = UTType.jpeg.identifier }
         let ext = typeID == UTType.jpeg.identifier ? "jpg" : (UTType(typeID)?.preferredFilenameExtension ?? "jpg")
 
         // JPEG has no transparency: put transparent images on white instead of black.
         if typeID == UTType.jpeg.identifier { image = flattenedOnWhite(image) }
-
-        let dir = o.outputDir ?? url.deletingLastPathComponent().appendingPathComponent(outputFolderName(), isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let temp = dir.appendingPathComponent(".\(UUID().uuidString).\(ext)")
-        defer { try? FileManager.default.removeItem(at: temp) }
 
         // Metadata: keep EXIF/GPS/etc., but orientation is already applied to the pixels.
         var outProps: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: o.quality]
@@ -182,21 +179,45 @@ enum Compressor {
         }
         outProps[kCGImagePropertyOrientation] = 1
 
-        guard let dest = CGImageDestinationCreateWithURL(temp as CFURL, typeID as CFString, 1, nil) else {
+        // Encode in memory, so a skipped photo doesn't leave an empty output folder.
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, typeID as CFString, 1, nil) else {
             throw CompressError.cannotWrite
         }
         CGImageDestinationAddImage(dest, image, outProps as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { throw CompressError.cannotWrite }
 
+        // Skip a copy that isn't smaller, unless it gives something else the user asked for: a real resize,
+        // no metadata, or JPEG from another format. 0.95 because "12 MP" phones really take 12.2 MP.
+        let original = (try? FileManager.default.attributesOfItem(atPath: url.path)) ?? [:]
+        if scale > 0.95, o.keepMetadata, o.format != .jpeg || typeID == sourceType,
+           let size = original[.size] as? Int, data.length >= size { throw CompressError.notSmaller }
+
+        let dir = o.outputDir ?? url.deletingLastPathComponent().appendingPathComponent(outputFolderName(), isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let temp = dir.appendingPathComponent(".\(UUID().uuidString).\(ext)")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        guard data.write(to: temp, atomically: false) else { throw CompressError.cannotWrite }
+
+        // Modification date goes first: setting an older one also moves the creation date back.
+        if o.keepMetadata {
+            for key in [FileAttributeKey.modificationDate, .creationDate] {
+                if let date = original[key] { try? FileManager.default.setAttributes([key: date], ofItemAtPath: temp.path) }
+            }
+        }
+
+        // Read after the dates are set: `modified` later tells whether this file is still ours.
         let attrs = try FileManager.default.attributesOfItem(atPath: temp.path)
         let base = url.deletingPathExtension().lastPathComponent
         let out: URL
         // Replace only our unchanged result in the same folder and format.
+        // The size matters too: the date is copied from the original, so another file can have the same one.
         if let old, old.url.deletingLastPathComponent().path == dir.path, old.url.pathExtension == ext,
            old.url.standardizedFileURL != url.standardizedFileURL,
            let id = old.fileID, let modified = old.modified,
            let current = try? FileManager.default.attributesOfItem(atPath: old.url.path),
-           current[.systemFileNumber] as? NSNumber == id, current[.modificationDate] as? Date == modified {
+           current[.systemFileNumber] as? NSNumber == id, current[.modificationDate] as? Date == modified,
+           (current[.size] as? NSNumber)?.int64Value == old.bytes {
             guard rename(temp.path, old.url.path) == 0 else { throw CompressError.cannotWrite }
             out = old.url
         } else {
@@ -241,7 +262,7 @@ enum Compressor {
 // MARK: - Model
 
 struct PhotoItem: Identifiable, Sendable {
-    enum Status: Sendable { case pending, working, done, failed(String) }
+    enum Status: Sendable { case pending, working, done, skipped, failed(String) }
     let id = UUID()
     let url: URL
     let originalBytes: Int64
@@ -249,7 +270,12 @@ struct PhotoItem: Identifiable, Sendable {
     var status: Status = .pending
     var result: CompressResult?
 
-    var isDone: Bool { if case .done = status { return true }; return false }
+    var isDone: Bool {
+        switch status {
+        case .done, .skipped: return true
+        default: return false
+        }
+    }
 }
 
 @MainActor
@@ -379,6 +405,7 @@ final class AppModel: ObservableObject {
             items[i].result = r
             account(items[i], factor: 1)
             items[i].status = .done
+        case .failure(CompressError.notSmaller): items[i].status = .skipped
         case .failure(let e): items[i].status = .failed(e.localizedDescription)
         }
     }
@@ -645,6 +672,7 @@ struct PhotoRow: View {
         let mpUnit = tr("Мп", "MP")
         let before = String(format: "%.1f %@ · %@", item.originalMP, mpUnit, formatBytes(item.originalBytes))
         if case .failed(let msg) = item.status { return "\(before) — \(msg)" }
+        if case .skipped = item.status { return "\(before) — \(CompressError.notSmaller.localizedDescription)" }
         guard let r = item.result else { return before }
         let mp = Double(r.width * r.height) / 1_000_000
         let pct = item.originalBytes > 0 ? Int(((1 - Double(r.bytes) / Double(item.originalBytes)) * 100).rounded()) : 0
@@ -677,6 +705,10 @@ struct PhotoRow: View {
         case .done:
             Image(systemName: "checkmark.circle.fill")
                 .symbolRenderingMode(.palette).foregroundStyle(.white, .green)
+                .font(.system(size: 16))
+        case .skipped:
+            Image(systemName: "equal.circle.fill")
+                .symbolRenderingMode(.palette).foregroundStyle(.white, .gray)
                 .font(.system(size: 16))
         case .failed:
             Image(systemName: "exclamationmark.circle.fill")

@@ -11,8 +11,9 @@ A small native macOS app that shrinks photos to a given number of **megapixels**
 - Set the target size in megapixels (presets 2 / 5 / 8 / 12 / 24 or any value)
 - Save as HEIC, JPEG or keep the original format, with adjustable quality
 - Drag & drop photos or whole folders (also onto the Dock icon)
-- Keeps EXIF metadata (date, camera, GPS) and applies rotation correctly
+- Keeps EXIF metadata (date, camera, GPS) and file dates, and applies rotation correctly
 - Never upscales and never overwrites originals: results go to a `Compressed` folder or a folder you pick
+- Makes no copy when it wouldn't be smaller than the original, unless you resize, convert to JPEG or remove metadata
 - English and Ukrainian interface
 - Skips multi-frame images and multi-page files to avoid losing content
 - Verifies signed GitHub Releases before unpacking updates
@@ -36,7 +37,7 @@ Needs only the Xcode Command Line Tools (`xcode-select --install`):
 ./build.sh            # → build/PhotoShrink.app
 ```
 
-Run `./Tests/check.sh` to check compression, queue state and update signatures using temporary files.
+Run `./Tests/check.sh` to check compression, queue state, saving to memory cards (exFAT) and update signatures using temporary files and a small temporary disk image.
 
 ## Publish a release
 
@@ -47,7 +48,7 @@ Keep a secure backup of `~/.config/PhotoShrink/release.key` outside the reposito
 ./release.sh 1.1.0
 ```
 
-This bumps the version, builds, zips, tags, pushes and creates a GitHub release using `gh`.
+This runs the checks, bumps the version, builds, zips, tags, pushes and creates a GitHub release using `gh`.
 Installed copies see the new version on their next launch (they check at most every 6 hours) or via **Check for Updates…**.
 
 ## License
@@ -63,8 +64,9 @@ Installed copies see the new version on their next launch (they check at most ev
 - Розмір у мегапікселях (кнопки 2 / 5 / 8 / 12 / 24 або будь-яке число)
 - HEIC / JPEG / як оригінал, регулювання якості
 - Перетягування фото або цілих папок
-- Зберігає метадані (дата, камера, GPS)
+- Зберігає метадані (дата, камера, GPS) і дати файлів
 - Не збільшує фото й не перезаписує оригінали
+- Не створює копію, якщо вона не менша за оригінал (крім зменшення розміру, конвертації в JPEG або видалення метаданих)
 - Українська та англійська мови
 - Пропускає багатокадрові та багатосторінкові файли
 - Перевіряє підпис оновлень із GitHub Releases перед розпакуванням

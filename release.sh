@@ -16,6 +16,7 @@ if git rev-parse "v$VER" >/dev/null 2>&1; then
 fi
 
 swift scripts/sign.swift
+./Tests/check.sh
 # Bump version in Info.plist
 PB=/usr/libexec/PlistBuddy
 $PB -c "Set :CFBundleShortVersionString $VER" Resources/Info.plist

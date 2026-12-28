@@ -236,6 +236,16 @@ enum Compressor {
             let name = n == 1 ? base : "\(base) (\(n))"
             let candidate = dir.appendingPathComponent(name).appendingPathExtension(ext)
             if renamex_np(temp.path, candidate.path, UInt32(RENAME_EXCL)) == 0 { return candidate }
+            if errno == ENOTSUP {
+                // exFAT and FAT32 (memory cards) can't do that in one step: claim a free name with an empty file, then replace it.
+                let fd = open(candidate.path, O_CREAT | O_EXCL, 0o644)
+                if fd >= 0 {
+                    close(fd)
+                    if rename(temp.path, candidate.path) == 0 { return candidate }
+                    unlink(candidate.path)
+                    throw CompressError.cannotWrite
+                }
+            }
             if errno != EEXIST { throw CompressError.cannotWrite }
             n += 1
         }
